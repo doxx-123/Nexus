@@ -1,0 +1,808 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Nexus: Group Planner & Resource Hub</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/moment.js/2.29.4/moment.min.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f9fc;
+        }
+        .tab-content {
+            display: none;
+        }
+        .tab-content.active {
+            display: block;
+        }
+    </style>
+</head>
+<body class="min-h-screen">
+
+    <!-- Firebase Imports and Setup -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, addDoc, setDoc, updateDoc, deleteDoc, onSnapshot, collection, query, where, arrayUnion, arrayRemove, getDocs, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db, auth, userId = null;
+        let events = [];
+        let resources = [];
+        let activities = [];
+        let birthdays = [];
+
+        // Set log level to Debug for better visibility
+        setLogLevel('Debug');
+
+        /**
+         * Initializes Firebase and authenticates the user.
+         */
+        async function initializeFirebase() {
+            if (!firebaseConfig) {
+                console.error("Firebase configuration is missing.");
+                document.getElementById('app-status').innerHTML = '<p class="text-red-600">Configuration Error: Firebase config not found. Cannot connect to database.</p>';
+                return;
+            }
+
+            try {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                // Authenticate using the provided token or anonymously
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                // Wait for auth state change to get the user ID
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        document.getElementById('user-id-display').textContent = `User ID: ${userId}`;
+                        document.getElementById('app-status').innerHTML = '<p class="text-green-600">Connected & Authenticated.</p>';
+                        console.log("Authenticated with user ID:", userId);
+                        setupRealtimeListeners();
+                        renderBirthdayAnnouncer(); // Initial render after auth
+                    } else {
+                        userId = crypto.randomUUID(); // Fallback to a random ID if sign-in fails
+                        document.getElementById('user-id-display').textContent = `User ID (Anon): ${userId}`;
+                        document.getElementById('app-status').innerHTML = '<p class="text-yellow-600">Signed in Anonymously.</p>';
+                        console.log("Signed in anonymously. Using random ID:", userId);
+                        setupRealtimeListeners();
+                        renderBirthdayAnnouncer(); // Initial render after auth
+                    }
+                });
+
+            } catch (error) {
+                console.error("Error initializing Firebase or signing in:", error);
+                document.getElementById('app-status').innerHTML = `<p class="text-red-600">Authentication Failed: ${error.message}</p>`;
+            }
+        }
+
+        /**
+         * Returns the path for a public collection shared among the group.
+         * @param {string} collectionName
+         */
+        const getCollectionPath = (collectionName) => {
+            return `artifacts/${appId}/public/data/${collectionName}`;
+        };
+
+        // --- REAL-TIME LISTENERS ---
+
+        /**
+         * Sets up real-time listeners for all main data collections.
+         */
+        function setupRealtimeListeners() {
+            if (!db) return;
+
+            // Events/Polls Listener
+            onSnapshot(collection(db, getCollectionPath('events')), (snapshot) => {
+                events = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                renderEvents();
+            }, (error) => { console.error("Error fetching events:", error); });
+
+            // Resources Listener
+            onSnapshot(collection(db, getCollectionPath('resources')), (snapshot) => {
+                resources = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                renderResources();
+            }, (error) => { console.error("Error fetching resources:", error); });
+
+            // Activities Listener (Assuming one primary group activity for simplicity)
+            onSnapshot(collection(db, getCollectionPath('activities')), (snapshot) => {
+                activities = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                renderActivityTracker();
+            }, (error) => { console.error("Error fetching activities:", error); });
+
+            // Birthdays Listener
+            onSnapshot(collection(db, getCollectionPath('birthdays')), (snapshot) => {
+                birthdays = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                renderBirthdayAnnouncer();
+            }, (error) => { console.error("Error fetching birthdays:", error); });
+
+            // Feedback Listener (Used internally for recommendation engine)
+            onSnapshot(collection(db, getCollectionPath('feedback')), (snapshot) => {
+                const feedback = snapshot.docs.map(doc => doc.data());
+                updateRecommendations(feedback);
+            }, (error) => { console.error("Error fetching feedback:", error); });
+        }
+
+
+        // --- UI & STATE LOGIC ---
+
+        /**
+         * Switches the active tab content.
+         * @param {string} tabName
+         */
+        window.switchTab = (tabName) => {
+            document.querySelectorAll('.tab-button').forEach(btn => {
+                if (btn.id === `${tabName}-tab`) {
+                    btn.classList.add('bg-indigo-700', 'text-white');
+                    btn.classList.remove('bg-indigo-100', 'text-indigo-800');
+                } else {
+                    btn.classList.remove('bg-indigo-700', 'text-white');
+                    btn.classList.add('bg-indigo-100', 'text-indigo-800');
+                }
+            });
+
+            document.querySelectorAll('.tab-content').forEach(content => {
+                if (content.id === `${tabName}-content`) {
+                    content.classList.add('active');
+                } else {
+                    content.classList.remove('active');
+                }
+            });
+        };
+
+        // --- FEATURE 1: EVENTS, POLLS, & CALENDAR ---
+
+        /**
+         * Renders the list of events and polls.
+         */
+        function renderEvents() {
+            const container = document.getElementById('events-list');
+            container.innerHTML = '';
+
+            events.sort((a, b) => moment(a.date) - moment(b.date));
+
+            if (events.length === 0) {
+                container.innerHTML = '<p class="text-gray-500">No group events scheduled yet. Start planning one!</p>';
+                return;
+            }
+
+            events.forEach(event => {
+                const isPast = moment(event.date).isBefore(moment());
+                const voteCount = Object.keys(event.votes || {}).length;
+                const userVote = event.votes ? event.votes[userId] : null;
+
+                const eventCard = document.createElement('div');
+                eventCard.className = `p-4 border-l-4 rounded-lg shadow-sm mb-4 transition duration-300 ${isPast ? 'bg-gray-100 border-gray-400 opacity-70' : 'bg-white border-indigo-500 hover:shadow-md'}`;
+                eventCard.innerHTML = `
+                    <h3 class="text-xl font-bold ${isPast ? 'text-gray-600' : 'text-indigo-700'}">${event.name}</h3>
+                    <p class="text-sm text-gray-500 mb-2">
+                        ${moment(event.date).format('LLL')} (${moment(event.date).fromNow()})
+                    </p>
+                    <p class="text-gray-700 mb-3">${event.details}</p>
+                    ${!isPast && event.pollActive ? `
+                        <div class="mt-3 p-3 bg-indigo-50 rounded-lg">
+                            <h4 class="font-semibold text-indigo-600 mb-2">Event Poll (${voteCount} votes)</h4>
+                            <div class="flex space-x-2">
+                                ${['Yes', 'No', 'Maybe'].map(option => `
+                                    <button onclick="recordVote('${event.id}', '${option}')"
+                                        class="px-3 py-1 text-sm rounded-full transition duration-150
+                                        ${userVote === option ? 'bg-indigo-500 text-white shadow-lg' : 'bg-white text-indigo-700 border border-indigo-300 hover:bg-indigo-100'}">
+                                        ${option}
+                                    </button>
+                                `).join('')}
+                            </div>
+                            ${userVote ? `<p class="text-xs text-indigo-500 mt-2">You voted: ${userVote}</p>` : ''}
+                        </div>
+                    ` : isPast ? `<p class="text-sm text-gray-500 italic">This event has passed.</p>` : `<p class="text-sm text-gray-500">No active poll.</p>`}
+                `;
+                container.appendChild(eventCard);
+            });
+        }
+
+        /**
+         * Records a vote for an event poll.
+         * @param {string} eventId
+         * @param {string} voteOption
+         */
+        window.recordVote = async (eventId, voteOption) => {
+            if (!userId) { console.error("User not authenticated."); return; }
+
+            try {
+                const eventRef = doc(db, getCollectionPath('events'), eventId);
+                const updateData = {
+                    [`votes.${userId}`]: voteOption
+                };
+                await updateDoc(eventRef, updateData);
+                console.log(`Vote recorded: ${voteOption} for event ${eventId}`);
+            } catch (error) {
+                console.error("Error recording vote:", error);
+            }
+        };
+
+        /**
+         * Adds a new group event.
+         */
+        window.addEvent = async () => {
+            const name = document.getElementById('event-name').value;
+            const date = document.getElementById('event-date').value;
+            const time = document.getElementById('event-time').value;
+            const details = document.getElementById('event-details').value;
+            const pollActive = document.getElementById('event-poll-active').checked;
+
+            if (!name || !date || !time) {
+                console.error("Missing required event fields.");
+                return;
+            }
+
+            try {
+                await addDoc(collection(db, getCollectionPath('events')), {
+                    name,
+                    date: moment(`${date} ${time}`).toISOString(),
+                    details,
+                    pollActive,
+                    votes: {},
+                    createdBy: userId,
+                    createdAt: moment().toISOString()
+                });
+
+                // Clear form
+                document.getElementById('event-form').reset();
+            } catch (error) {
+                console.error("Error adding event:", error);
+            }
+        };
+
+        // --- FEATURE 2: RESOURCE BANK ---
+
+        /**
+         * Renders the list of resources.
+         */
+        function renderResources() {
+            const container = document.getElementById('resources-list');
+            container.innerHTML = '';
+
+            if (resources.length === 0) {
+                container.innerHTML = '<p class="text-gray-500">No opportunities posted yet. Be the first to share!</p>';
+                return;
+            }
+
+            resources.sort((a, b) => moment(b.date) - moment(a.date));
+
+            resources.forEach(resource => {
+                const bgColor = resource.type === 'Internship' ? 'bg-blue-50' :
+                                resource.type === 'Scholarship' ? 'bg-green-50' :
+                                'bg-yellow-50';
+                const textColor = resource.type === 'Internship' ? 'text-blue-700' :
+                                  resource.type === 'Scholarship' ? 'text-green-700' :
+                                  'text-yellow-700';
+
+                const resourceCard = document.createElement('div');
+                resourceCard.className = `p-4 ${bgColor} rounded-lg shadow-sm mb-3 transition duration-300 hover:shadow-md`;
+                resourceCard.innerHTML = `
+                    <div class="flex justify-between items-start">
+                        <h3 class="text-lg font-bold text-gray-800">${resource.title}</h3>
+                        <span class="px-2 py-0.5 text-xs font-semibold rounded-full ${textColor} ${bgColor.replace('50', '200')}">${resource.type}</span>
+                    </div>
+                    <p class="text-sm text-gray-500 mt-1 mb-2">
+                        Posted by <span class="font-mono text-xs">${resource.postedBy.substring(0, 8)}...</span> on ${moment(resource.date).format('MMM Do')}
+                    </p>
+                    <a href="${resource.link}" target="_blank" class="text-indigo-600 hover:text-indigo-800 transition duration-150 font-medium text-sm inline-flex items-center">
+                        View Opportunity
+                        <svg class="w-4 h-4 ml-1" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path></svg>
+                    </a>
+                `;
+                container.appendChild(resourceCard);
+            });
+        }
+
+        /**
+         * Adds a new resource opportunity.
+         */
+        window.addResource = async () => {
+            const title = document.getElementById('resource-title').value;
+            const link = document.getElementById('resource-link').value;
+            const type = document.getElementById('resource-type').value;
+
+            if (!title || !link || !type) {
+                console.error("Missing required resource fields.");
+                return;
+            }
+
+            try {
+                await addDoc(collection(db, getCollectionPath('resources')), {
+                    title,
+                    link,
+                    type,
+                    postedBy: userId,
+                    date: moment().toISOString()
+                });
+
+                // Clear form
+                document.getElementById('resource-form').reset();
+            } catch (error) {
+                console.error("Error adding resource:", error);
+            }
+        };
+
+        // --- FEATURE 3: GROUP ACTIVITY TRACKER & RECOMMENDATION ---
+
+        /**
+         * Renders the group activity tracker UI.
+         */
+        function renderActivityTracker() {
+            const trackerContainer = document.getElementById('activity-tracker-container');
+            const recommendationOutput = document.getElementById('recommendation-output');
+            trackerContainer.innerHTML = '';
+            recommendationOutput.innerHTML = '';
+
+            const currentActivity = activities.find(a => a.name === 'French Learning'); // Hardcode the current activity for simplicity
+
+            if (currentActivity) {
+                const totalMembers = Object.keys(currentActivity.members || {}).length;
+                const userProgress = currentActivity.members ? currentActivity.members[userId] || 0 : 0;
+                const totalProgress = Object.values(currentActivity.members || {}).reduce((sum, p) => sum + p, 0);
+
+                trackerContainer.innerHTML = `
+                    <div class="bg-white p-6 rounded-xl shadow-lg mb-6 border-l-4 border-teal-500">
+                        <h3 class="text-2xl font-extrabold text-teal-700">${currentActivity.name} Group Goal</h3>
+                        <p class="text-gray-600 mb-4">${currentActivity.goal}</p>
+
+                        <div class="mb-4">
+                            <h4 class="font-semibold text-gray-700">Group Progress Summary</h4>
+                            <p class="text-sm text-gray-500">Total sessions logged by the group: <span class="font-bold">${totalProgress}</span></p>
+                            <p class="text-sm text-gray-500">Active participants: <span class="font-bold">${totalMembers}</span></p>
+                        </div>
+
+                        <div class="mb-6">
+                            <h4 class="font-semibold text-gray-700">Your Progress: ${userProgress} Sessions</h4>
+                            <form onsubmit="event.preventDefault(); logProgress('${currentActivity.id}');" class="flex space-x-2 mt-2">
+                                <input type="number" id="session-count" placeholder="Sessions completed" min="1" class="flex-grow p-2 border border-gray-300 rounded-lg focus:ring-teal-500 focus:border-teal-500">
+                                <button type="submit" class="bg-teal-600 text-white px-4 py-2 rounded-lg font-semibold hover:bg-teal-700 transition duration-150">Log</button>
+                            </form>
+                        </div>
+
+                        <!-- Feedback Form -->
+                        <div class="mt-4 pt-4 border-t border-gray-200">
+                            <h4 class="font-semibold text-gray-700 mb-3">Quantitative Feedback</h4>
+                            <p class="text-sm text-gray-500 mb-2">How much did you enjoy this activity? (1=Low, 5=High)</p>
+                            <form onsubmit="event.preventDefault(); submitFeedback('${currentActivity.id}');" id="feedback-form" class="flex space-x-2">
+                                <select id="activity-rating" required class="p-2 border border-gray-300 rounded-lg focus:ring-teal-500 focus:border-teal-500">
+                                    <option value="" disabled selected>Rate</option>
+                                    <option value="1">1 - Didn't like</option>
+                                    <option value="2">2</option>
+                                    <option value="3">3 - Neutral</option>
+                                    <option value="4">4</option>
+                                    <option value="5">5 - Loved it!</option>
+                                </select>
+                                <button type="submit" class="bg-teal-500 text-white px-4 py-2 rounded-lg font-semibold hover:bg-teal-600 transition duration-150">Submit Feedback</button>
+                            </form>
+                        </div>
+                    </div>
+                `;
+            } else {
+                 trackerContainer.innerHTML = `
+                    <p class="text-gray-500 mb-4">No primary group activity set. Initializing 'French Learning' goal for demonstration.</p>
+                    <button onclick="initializeActivity()" class="bg-teal-600 text-white px-4 py-2 rounded-lg font-semibold hover:bg-teal-700 transition duration-150">Set Default Activity</button>
+                `;
+            }
+        }
+
+        /**
+         * Initializes a default activity if none exists.
+         */
+        window.initializeActivity = async () => {
+             try {
+                await addDoc(collection(db, getCollectionPath('activities')), {
+                    name: 'French Learning',
+                    goal: 'Complete 100 group lessons by year end.',
+                    type: 'Language', // Used for recommendations
+                    members: {}
+                });
+            } catch (error) {
+                console.error("Error initializing activity:", error);
+            }
+        }
+
+        /**
+         * Logs user progress for the current activity.
+         * @param {string} activityId
+         */
+        window.logProgress = async (activityId) => {
+            const sessionCountInput = document.getElementById('session-count');
+            const count = parseInt(sessionCountInput.value, 10);
+
+            if (!userId || isNaN(count) || count <= 0) {
+                console.error("Invalid progress count or user ID.");
+                return;
+            }
+
+            try {
+                const activityRef = doc(db, getCollectionPath('activities'), activityId);
+                const currentActivity = activities.find(a => a.id === activityId);
+                const currentProgress = currentActivity.members?.[userId] || 0;
+                const newProgress = currentProgress + count;
+
+                await updateDoc(activityRef, {
+                    [`members.${userId}`]: newProgress
+                });
+                sessionCountInput.value = '';
+            } catch (error) {
+                console.error("Error logging progress:", error);
+            }
+        };
+
+        /**
+         * Submits quantitative feedback for an activity.
+         * @param {string} activityId
+         */
+        window.submitFeedback = async (activityId) => {
+            const rating = parseInt(document.getElementById('activity-rating').value, 10);
+            if (!userId || isNaN(rating)) { console.error("Invalid rating or user ID."); return; }
+
+            try {
+                // Check if user has already submitted feedback for this activity
+                const q = query(collection(db, getCollectionPath('feedback')), where("activityId", "==", activityId), where("userId", "==", userId));
+                const existingDocs = await getDocs(q);
+
+                if (!existingDocs.empty) {
+                    // Update existing feedback (optional: in a real app, you might want multiple feedback entries)
+                    await updateDoc(existingDocs.docs[0].ref, { rating, timestamp: moment().toISOString() });
+                } else {
+                    // Add new feedback
+                    await addDoc(collection(db, getCollectionPath('feedback')), {
+                        activityId,
+                        userId,
+                        rating,
+                        type: activities.find(a => a.id === activityId)?.type,
+                        timestamp: moment().toISOString()
+                    });
+                }
+                document.getElementById('feedback-form').reset();
+            } catch (error) {
+                console.error("Error submitting feedback:", error);
+            }
+        };
+
+        /**
+         * Recommendation Engine Logic: Updates recommendations based on cumulative feedback.
+         * @param {Array<Object>} feedback - All feedback documents.
+         */
+        function updateRecommendations(feedback) {
+            const recommendationOutput = document.getElementById('recommendation-output');
+            recommendationOutput.innerHTML = '';
+
+            if (feedback.length === 0) {
+                recommendationOutput.innerHTML = '<p class="text-gray-500 p-4 bg-white rounded-lg">Submit feedback on group activities to generate recommendations!</p>';
+                return;
+            }
+
+            // 1. Group feedback by activity type
+            const typeScores = feedback.reduce((acc, item) => {
+                if (item.type) {
+                    acc[item.type] = acc[item.type] || { sum: 0, count: 0 };
+                    acc[item.type].sum += item.rating;
+                    acc[item.type].count += 1;
+                }
+                return acc;
+            }, {});
+
+            // 2. Calculate average score for each type
+            const averageScores = Object.entries(typeScores).map(([type, data]) => ({
+                type,
+                average: data.sum / data.count
+            }));
+
+            // 3. Find the highest rated type
+            averageScores.sort((a, b) => b.average - a.average);
+            const highestRated = averageScores[0];
+            const recommendation = getNextActivityIdea(highestRated.type);
+
+            recommendationOutput.innerHTML = `
+                <div class="bg-white p-6 rounded-xl shadow-lg border-l-4 border-pink-500">
+                    <h3 class="text-2xl font-extrabold text-pink-700 mb-2">Activity Recommendation Engine</h3>
+                    <p class="text-gray-700">
+                        Based on <span class="font-bold">${feedback.length}</span> pieces of cumulative group feedback,
+                        your highest rated activity type is **${highestRated.type}** (Average Rating: ${highestRated.average.toFixed(2)}/5).
+                    </p>
+                    <div class="mt-4 p-4 bg-pink-50 rounded-lg">
+                        <p class="font-semibold text-pink-700">Next Recommended Activity:</p>
+                        <p class="text-lg font-bold text-pink-800">${recommendation.title}</p>
+                        <p class="text-sm text-gray-600">${recommendation.description}</p>
+                    </div>
+                </div>
+            `;
+        }
+
+        /**
+         * Simple function to map a high-rated activity type to a new idea.
+         * @param {string} type
+         */
+        function getNextActivityIdea(type) {
+            const ideas = {
+                'Language': { title: 'Mandarin Calligraphy Workshop', description: 'Since you enjoy language, try a visually engaging cultural activity.' },
+                'Fitness': { title: 'Group Bouldering Session', description: 'High ratings in fitness suggest a fun, competitive physical challenge.' },
+                'Creative': { title: 'Collaborative Short Film Project', description: 'Capitalize on the group’s creative energy with a large-scale project.' },
+                'Social': { title: 'A Themed Escape Room Adventure', description: 'Social success means focusing on highly interactive, collaborative games.' },
+                'Academic': { title: 'Monthly TED Talk Discussion Group', description: 'Build on academic interest with stimulating intellectual discussions.' },
+                // Default fallback
+                'default': { title: 'A New Board Game Night', description: 'A classic low-stakes social activity to maintain group cohesion.' }
+            };
+            return ideas[type] || ideas['default'];
+        }
+
+        // --- FEATURE 4: BIRTHDAY TRACKER/ANNOUNCER ---
+
+        /**
+         * Renders the upcoming birthdays list and announcement.
+         */
+        function renderBirthdayAnnouncer() {
+            const container = document.getElementById('birthday-announcer');
+            container.innerHTML = '';
+
+            if (birthdays.length === 0) {
+                container.innerHTML = '<p class="text-gray-500">No birthdays added yet.</p>';
+                return;
+            }
+
+            // Calculate next upcoming birthday
+            const today = moment();
+            const nextBirthdays = birthdays
+                .map(b => {
+                    const dob = moment(b.dob);
+                    // Get the date of the next birthday (could be this year or next)
+                    let nextBday = dob.clone().year(today.year());
+                    if (nextBday.isBefore(today, 'day')) {
+                        nextBday.add(1, 'year');
+                    }
+                    return { ...b, nextBday, daysAway: nextBday.diff(today, 'days') };
+                })
+                .filter(b => b.daysAway >= 0) // Only look at today and future dates
+                .sort((a, b) => a.daysAway - b.daysAway)
+                .slice(0, 5); // Show next 5
+
+            if (nextBirthdays.length === 0) {
+                container.innerHTML = '<p class="text-gray-500">No upcoming birthdays this year!</p>';
+                return;
+            }
+
+            container.innerHTML = `
+                <h3 class="text-xl font-bold text-pink-600 mb-4">Upcoming Celebrations <span class="text-xl">🎂</span></h3>
+                <ul class="space-y-2">
+                    ${nextBirthdays.map(b => {
+                        const daysText = b.daysAway === 0 ? 'TODAY!' : `${b.daysAway} days away`;
+                        return `
+                            <li class="flex justify-between items-center p-3 bg-pink-50 rounded-lg shadow-sm">
+                                <span class="font-semibold text-gray-700">${b.name} (${b.nextBday.format('MMM Do')})</span>
+                                <span class="text-sm font-bold ${b.daysAway === 0 ? 'text-red-600 animate-pulse' : 'text-pink-500'}">${daysText}</span>
+                            </li>
+                        `;
+                    }).join('')}
+                </ul>
+            `;
+        }
+
+        /**
+         * Adds a new person's birthday.
+         */
+        window.addBirthday = async () => {
+            const name = document.getElementById('bday-name').value;
+            const dob = document.getElementById('bday-date').value;
+
+            if (!name || !dob) {
+                console.error("Missing required birthday fields.");
+                return;
+            }
+
+            try {
+                await addDoc(collection(db, getCollectionPath('birthdays')), {
+                    name,
+                    dob: dob, // Store as YYYY-MM-DD
+                    addedBy: userId
+                });
+                document.getElementById('bday-form').reset();
+            } catch (error) {
+                console.error("Error adding birthday:", error);
+            }
+        };
+
+        // Initialize the app on window load
+        window.onload = initializeFirebase;
+    </script>
+
+    <!-- Main Application UI -->
+    <div class="max-w-7xl mx-auto p-4 sm:p-6 lg:p-8">
+        <header class="mb-8">
+            <h1 class="text-4xl font-extrabold text-indigo-800 tracking-tight">
+                Nexus: Group Collaboration Hub
+            </h1>
+            <div class="flex justify-between items-center text-sm text-gray-600 mt-2">
+                <p id="app-status">Connecting to database...</p>
+                <p id="user-id-display" class="font-mono text-xs"></p>
+            </div>
+        </header>
+
+        <!-- Birthday Announcer & Quick Info Bar -->
+        <div class="grid grid-cols-1 lg:grid-cols-4 gap-6 mb-8">
+            <div id="birthday-announcer" class="lg:col-span-1 p-4 bg-white rounded-xl shadow-lg">
+                <!-- Birthdays rendered here -->
+            </div>
+            <div class="lg:col-span-3">
+                <!-- Navigation Tabs -->
+                <div class="flex flex-wrap gap-2 mb-4">
+                    <button id="calendar-tab" onclick="switchTab('calendar')" class="tab-button px-4 py-2 rounded-full font-semibold bg-indigo-700 text-white transition duration-150">Events & Polls</button>
+                    <button id="resources-tab" onclick="switchTab('resources')" class="tab-button px-4 py-2 rounded-full font-semibold bg-indigo-100 text-indigo-800 hover:bg-indigo-200 transition duration-150">Resource Bank</button>
+                    <button id="activities-tab" onclick="switchTab('activities')" class="tab-button px-4 py-2 rounded-full font-semibold bg-indigo-100 text-indigo-800 hover:bg-indigo-200 transition duration-150">Activity Tracker & AI</button>
+                    <button id="google-sync-tab" onclick="switchTab('google-sync')" class="tab-button px-4 py-2 rounded-full font-semibold bg-indigo-100 text-indigo-800 hover:bg-indigo-200 transition duration-150">Google Sync Info</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- TAB CONTENT CONTAINER -->
+        <div class="bg-white p-6 sm:p-10 rounded-xl shadow-2xl">
+
+            <!-- 1. EVENTS & POLLS TAB (Default Active) -->
+            <div id="calendar-content" class="tab-content active">
+                <h2 class="text-3xl font-bold text-gray-800 mb-6 border-b pb-2">Group Events Calendar & Voting</h2>
+
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                    <!-- Event List -->
+                    <div class="lg:col-span-2">
+                        <h3 class="text-xl font-semibold text-indigo-700 mb-4">Upcoming Events</h3>
+                        <div id="events-list" class="space-y-4">
+                            <!-- Events populated by JS -->
+                        </div>
+                    </div>
+
+                    <!-- Add Event Form -->
+                    <div class="lg:col-span-1 p-6 bg-indigo-50 rounded-xl border border-indigo-200">
+                        <h3 class="text-xl font-semibold text-indigo-700 mb-4">Plan a New Event</h3>
+                        <form id="event-form" onsubmit="event.preventDefault(); addEvent();">
+                            <div class="mb-4">
+                                <label for="event-name" class="block text-sm font-medium text-gray-700">Event Name</label>
+                                <input type="text" id="event-name" required class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 focus:border-indigo-500 focus:ring-indigo-500">
+                            </div>
+                            <div class="mb-4 flex space-x-2">
+                                <div class="w-1/2">
+                                    <label for="event-date" class="block text-sm font-medium text-gray-700">Date</label>
+                                    <input type="date" id="event-date" required class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 focus:border-indigo-500 focus:ring-indigo-500">
+                                </div>
+                                <div class="w-1/2">
+                                    <label for="event-time" class="block text-sm font-medium text-gray-700">Time</label>
+                                    <input type="time" id="event-time" required class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 focus:border-indigo-500 focus:ring-indigo-500">
+                                </div>
+                            </div>
+                            <div class="mb-4">
+                                <label for="event-details" class="block text-sm font-medium text-gray-700">Details</label>
+                                <textarea id="event-details" rows="3" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 focus:border-indigo-500 focus:ring-indigo-500"></textarea>
+                            </div>
+                            <div class="mb-6 flex items-center">
+                                <input type="checkbox" id="event-poll-active" checked class="h-4 w-4 text-indigo-600 border-gray-300 rounded focus:ring-indigo-500">
+                                <label for="event-poll-active" class="ml-2 block text-sm text-gray-900">Activate Voting Poll?</label>
+                            </div>
+                            <button type="submit" class="w-full py-2 px-4 border border-transparent rounded-lg shadow-sm text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 transition duration-150">
+                                Post Event
+                            </button>
+                        </form>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 2. RESOURCE BANK TAB -->
+            <div id="resources-content" class="tab-content">
+                <h2 class="text-3xl font-bold text-gray-800 mb-6 border-b pb-2">Academic & Career Resource Bank</h2>
+
+                <div class="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                    <!-- Resource List -->
+                    <div class="lg:col-span-2">
+                        <h3 class="text-xl font-semibold text-gray-700 mb-4">Posted Opportunities</h3>
+                        <div id="resources-list" class="space-y-4">
+                            <!-- Resources populated by JS -->
+                        </div>
+                    </div>
+
+                    <!-- Add Resource Form -->
+                    <div class="lg:col-span-1 p-6 bg-yellow-50 rounded-xl border border-yellow-200">
+                        <h3 class="text-xl font-semibold text-yellow-800 mb-4">Post a New Opportunity</h3>
+                        <form id="resource-form" onsubmit="event.preventDefault(); addResource();">
+                            <div class="mb-4">
+                                <label for="resource-title" class="block text-sm font-medium text-gray-700">Title / Company</label>
+                                <input type="text" id="resource-title" required class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 focus:border-yellow-500 focus:ring-yellow-500">
+                            </div>
+                            <div class="mb-4">
+                                <label for="resource-link" class="block text-sm font-medium text-gray-700">Application Link</label>
+                                <input type="url" id="resource-link" required placeholder="https://..." class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 focus:border-yellow-500 focus:ring-yellow-500">
+                            </div>
+                            <div class="mb-6">
+                                <label for="resource-type" class="block text-sm font-medium text-gray-700">Opportunity Type</label>
+                                <select id="resource-type" required class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 focus:border-yellow-500 focus:ring-yellow-500">
+                                    <option value="" disabled selected>Select Type</option>
+                                    <option value="Internship">Internship</option>
+                                    <option value="Scholarship">Scholarship</option>
+                                    <option value="Academic">Academic</option>
+                                    <option value="Other">Other</option>
+                                </select>
+                            </div>
+                            <button type="submit" class="w-full py-2 px-4 border border-transparent rounded-lg shadow-sm text-sm font-medium text-white bg-yellow-600 hover:bg-yellow-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-yellow-500 transition duration-150">
+                                Share Resource
+                            </button>
+                        </form>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 3. ACTIVITY TRACKER & AI TAB -->
+            <div id="activities-content" class="tab-content">
+                <h2 class="text-3xl font-bold text-gray-800 mb-6 border-b pb-2">Group Activity & Feedback Tracker</h2>
+
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                    <!-- Activity Tracker -->
+                    <div id="activity-tracker-container">
+                        <!-- Activity tracking UI rendered by JS -->
+                    </div>
+
+                    <!-- Recommendation Engine -->
+                    <div id="recommendation-output">
+                        <!-- Recommendation UI rendered by JS -->
+                    </div>
+
+                    <div class="lg:col-span-2">
+                        <div class="mt-8 p-6 bg-pink-50 rounded-xl border border-pink-200">
+                            <h3 class="text-xl font-semibold text-pink-700 mb-4">Add a Birthday</h3>
+                            <form id="bday-form" onsubmit="event.preventDefault(); addBirthday();" class="flex flex-col sm:flex-row gap-4">
+                                <div class="flex-grow">
+                                    <label for="bday-name" class="block text-sm font-medium text-gray-700">Friend's Name</label>
+                                    <input type="text" id="bday-name" required class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 focus:border-pink-500 focus:ring-pink-500">
+                                </div>
+                                <div class="flex-grow">
+                                    <label for="bday-date" class="block text-sm font-medium text-gray-700">Date of Birth</label>
+                                    <input type="date" id="bday-date" required class="mt-1 block w-full rounded-md border-gray-300 shadow-sm p-2 focus:border-pink-500 focus:ring-pink-500">
+                                </div>
+                                <div class="sm:self-end">
+                                    <button type="submit" class="w-full sm:w-auto py-2 px-4 border border-transparent rounded-lg shadow-sm text-sm font-medium text-white bg-pink-600 hover:bg-pink-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-pink-500 transition duration-150">
+                                        Add
+                                    </button>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 4. GOOGLE SYNC INFO TAB -->
+            <div id="google-sync-content" class="tab-content">
+                <h2 class="text-3xl font-bold text-gray-800 mb-6 border-b pb-2">Google Calendar Sync (Technical Details)</h2>
+
+                <div class="p-6 bg-gray-100 rounded-xl border border-gray-300">
+                    <p class="text-lg font-semibold text-gray-700 mb-4">Why full Google Calendar sync is challenging here:</p>
+                    <p class="text-gray-600 mb-4">
+                        Full synchronization requires OAuth 2.0 authentication with the Google API, which involves securely storing **API keys** and handling **redirect URLs**. Since this application runs entirely in a single, public-facing frontend file, we cannot securely handle the backend server logic required to manage access tokens and protect user data.
+                    </p>
+                    <p class="text-gray-600 mb-4">
+                        **In a real-world scenario, you would need to set up a dedicated backend server (e.g., using Node.js, Python, or Firebase Functions) to perform this secure API communication.**
+                    </p>
+                    <div class="mt-6 p-4 bg-white border-l-4 border-red-500 rounded-lg">
+                        <h4 class="font-bold text-red-600">Workaround Solution:</h4>
+                        <p class="text-gray-700 text-sm">
+                            For now, please use the **Events & Polls** tab as your official group calendar. You can also manually create and share a single, **read-only Google Calendar link** for your group to reference external items.
+                        </p>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>
